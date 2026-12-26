@@ -1,58 +1,32 @@
-"""
-Feature Store client module.
-Supports both synchronous (httpx) and asynchronous usage.
-"""
+"""Client for the feature store."""
 
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-import httpx
-
-from .exceptions import _raise_for_status
+from ._http import BaseClient, segment
 
 
-class FeatureStoreClient:
-    """
-    Client for the Cortex Feature Store service.
+def _isoformat(value: Any) -> str:
+    return value.isoformat() if isinstance(value, datetime) else value
 
-    Examples
-    --------
-    Push features (sync):
-        client.features.push("user_features", "u_123", {"age": 34, "balance": 1500.0})
 
-    Get online features (sync):
-        result = client.features.get("user_features", ["u_123", "u_456"])
-    """
-
-    def __init__(self, base_url: str, timeout: float = 10.0):
-        self._base = base_url.rstrip("/")
-        self._timeout = timeout
-
-    # ── Feature Groups ────────────────────────────────────────────────────────
-
-    def create_group(self, name: str, description: str = "", tags: Dict = {}) -> dict:
-        """Create a new feature group."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/feature-groups/",
-                json={"name": name, "description": description, "tags": tags},
-            )
-            _raise_for_status(r)
-            return r.json()
+class FeatureStoreClient(BaseClient):
+    def create_group(
+        self, name: str, description: str = "", tags: Optional[Dict] = None
+    ) -> dict:
+        body = {"name": name, "description": description, "tags": tags or {}}
+        return self._request("POST", "/feature-groups/", json=body)
 
     def list_groups(self) -> List[dict]:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/feature-groups/")
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", "/feature-groups/")
 
     def get_group(self, name: str) -> dict:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/feature-groups/{name}")
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", f"/feature-groups/{segment(name)}")
+
+    def delete_group(self, name: str) -> None:
+        self._request("DELETE", f"/feature-groups/{segment(name)}")
 
     def add_feature_definition(
         self,
@@ -61,15 +35,20 @@ class FeatureStoreClient:
         dtype: str = "float",
         description: str = "",
     ) -> dict:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/feature-groups/{group_name}/features",
-                json={"name": feature_name, "dtype": dtype, "description": description},
-            )
-            _raise_for_status(r)
-            return r.json()
+        body = {"name": feature_name, "dtype": dtype, "description": description}
+        path = f"/feature-groups/{segment(group_name)}/features"
+        return self._request("POST", path, json=body)
 
-    # ── Feature Values ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _push_body(
+        entity_id: str,
+        features: Dict[str, Any],
+        event_timestamp: Optional[datetime],
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"entity_id": entity_id, "features": features}
+        if event_timestamp:
+            body["event_timestamp"] = event_timestamp.isoformat()
+        return body
 
     def push(
         self,
@@ -78,50 +57,10 @@ class FeatureStoreClient:
         features: Dict[str, Any],
         event_timestamp: Optional[datetime] = None,
     ) -> dict:
-        """Push feature values to the online + offline store."""
-        payload: Dict[str, Any] = {"entity_id": entity_id, "features": features}
-        if event_timestamp:
-            payload["event_timestamp"] = event_timestamp.isoformat()
-
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(f"{self._base}/features/{group_name}/push", json=payload)
-            _raise_for_status(r)
-            return r.json()
-
-    def get(
-        self,
-        group_name: str,
-        entity_ids: List[str],
-        feature_names: Optional[List[str]] = None,
-    ) -> List[dict]:
-        """Get latest feature values from the online store (Redis)."""
-        payload: Dict[str, Any] = {"entity_ids": entity_ids}
-        if feature_names:
-            payload["feature_names"] = feature_names
-
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(f"{self._base}/online/{group_name}/get", json=payload)
-            _raise_for_status(r)
-            return r.json()
-
-    def get_history(
-        self,
-        group_name: str,
-        entity_id: str,
-        feature_name: Optional[str] = None,
-        limit: int = 100,
-    ) -> List[dict]:
-        """Get historical feature values from the offline store (PostgreSQL)."""
-        params: Dict[str, Any] = {"entity_id": entity_id, "limit": limit}
-        if feature_name:
-            params["feature_name"] = feature_name
-
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/features/{group_name}/history", params=params)
-            _raise_for_status(r)
-            return r.json()
-
-    # ── Async variants ─────────────────────────────────────────────────────────
+        """Write feature values to the online and offline stores."""
+        body = self._push_body(entity_id, features, event_timestamp)
+        path = f"/features/{segment(group_name)}/push"
+        return self._request("POST", path, json=body)
 
     async def apush(
         self,
@@ -130,14 +69,19 @@ class FeatureStoreClient:
         features: Dict[str, Any],
         event_timestamp: Optional[datetime] = None,
     ) -> dict:
-        payload: Dict[str, Any] = {"entity_id": entity_id, "features": features}
-        if event_timestamp:
-            payload["event_timestamp"] = event_timestamp.isoformat()
+        body = self._push_body(entity_id, features, event_timestamp)
+        path = f"/features/{segment(group_name)}/push"
+        return await self._arequest("POST", path, json=body)
 
-        async with httpx.AsyncClient(timeout=self._timeout) as c:
-            r = await c.post(f"{self._base}/features/{group_name}/push", json=payload)
-            _raise_for_status(r)
-            return r.json()
+    def get(
+        self,
+        group_name: str,
+        entity_ids: List[str],
+        feature_names: Optional[List[str]] = None,
+    ) -> List[dict]:
+        """Latest values from the online store."""
+        body = {"entity_ids": entity_ids, "feature_names": feature_names}
+        return self._request("POST", f"/online/{segment(group_name)}/get", json=body)
 
     async def aget(
         self,
@@ -145,11 +89,40 @@ class FeatureStoreClient:
         entity_ids: List[str],
         feature_names: Optional[List[str]] = None,
     ) -> List[dict]:
-        payload: Dict[str, Any] = {"entity_ids": entity_ids}
-        if feature_names:
-            payload["feature_names"] = feature_names
+        body = {"entity_ids": entity_ids, "feature_names": feature_names}
+        path = f"/online/{segment(group_name)}/get"
+        return await self._arequest("POST", path, json=body)
 
-        async with httpx.AsyncClient(timeout=self._timeout) as c:
-            r = await c.post(f"{self._base}/online/{group_name}/get", json=payload)
-            _raise_for_status(r)
-            return r.json()
+    def get_training_data(
+        self,
+        group_name: str,
+        rows: List[Dict[str, Any]],
+        feature_names: Optional[List[str]] = None,
+        max_age_seconds: Optional[int] = None,
+        exclude_late_arrivals: bool = False,
+    ) -> List[dict]:
+        """Point-in-time features for rows of {entity_id, timestamp}."""
+        body = {
+            "rows": [
+                {**row, "timestamp": _isoformat(row["timestamp"])} for row in rows
+            ],
+            "feature_names": feature_names,
+            "max_age_seconds": max_age_seconds,
+            "exclude_late_arrivals": exclude_late_arrivals,
+        }
+        path = f"/features/{segment(group_name)}/training-data"
+        return self._request("POST", path, json=body)
+
+    def get_history(
+        self,
+        group_name: str,
+        entity_id: str,
+        feature_name: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[dict]:
+        """Historical values from the offline store."""
+        params: Dict[str, Any] = {"entity_id": entity_id, "limit": limit}
+        if feature_name:
+            params["feature_name"] = feature_name
+        path = f"/features/{segment(group_name)}/history"
+        return self._request("GET", path, params=params)

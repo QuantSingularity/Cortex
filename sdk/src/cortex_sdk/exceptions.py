@@ -6,24 +6,33 @@ class CortexError(Exception):
         self.status_code = status_code
 
 
+class CortexAuthError(CortexError):
+    """Missing or invalid API key (HTTP 401 or 403)."""
+
+
 class CortexNotFoundError(CortexError):
     """Resource not found (HTTP 404)."""
 
 
 class CortexConflictError(CortexError):
-    """Resource already exists (HTTP 409)."""
+    """Resource already exists or is busy (HTTP 409)."""
 
 
 class CortexServiceError(CortexError):
-    """Upstream service error (HTTP 5xx)."""
+    """Server side failure (HTTP 5xx)."""
+
+
+_BY_STATUS = {
+    401: CortexAuthError,
+    403: CortexAuthError,
+    404: CortexNotFoundError,
+    409: CortexConflictError,
+}
 
 
 def _raise_for_status(response) -> None:
-    if response.status_code == 404:
-        raise CortexNotFoundError(response.text, status_code=404)
-    if response.status_code == 409:
-        raise CortexConflictError(response.text, status_code=409)
-    if response.status_code >= 500:
-        raise CortexServiceError(response.text, status_code=response.status_code)
-    if response.status_code >= 400:
-        raise CortexError(response.text, status_code=response.status_code)
+    code = response.status_code
+    if code < 400:
+        return
+    error = _BY_STATUS.get(code, CortexServiceError if code >= 500 else CortexError)
+    raise error(response.text, status_code=code)

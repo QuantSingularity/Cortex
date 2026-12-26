@@ -1,32 +1,16 @@
+from __future__ import annotations
+
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 
 @dataclass
 class CortexConfig:
-    """
-    Configuration for the Cortex SDK.
+    """Configuration for the SDK.
 
-    Parameters
-    ----------
-    base_url : str
-        Base URL of the Cortex gateway (or feature-store host).
-        If all services are on separate ports, override each URL individually.
-    feature_store_url : str, optional
-        Defaults to base_url:8001
-    model_registry_url : str, optional
-        Defaults to base_url:8002
-    serving_url : str, optional
-        Defaults to base_url:8003
-    drift_detection_url : str, optional
-        Defaults to base_url:8004
-    scheduler_url : str, optional
-        Defaults to base_url:8005
-    kafka_bootstrap_servers : str, optional
-        For direct Kafka feature publishing (bypasses HTTP).
-    timeout : float
-        HTTP request timeout in seconds (default 10).
+    Each service URL defaults to `base_url` plus its standard port. `api_key`
+    must match CORTEX_API_KEY on the server.
     """
 
     base_url: str = "http://localhost"
@@ -37,6 +21,7 @@ class CortexConfig:
     scheduler_url: Optional[str] = None
     kafka_bootstrap_servers: Optional[str] = None
     timeout: float = 10.0
+    api_key: Optional[str] = field(default=None, repr=False)
 
     def __post_init__(self):
         self.feature_store_url = self.feature_store_url or f"{self.base_url}:8001"
@@ -47,7 +32,6 @@ class CortexConfig:
 
     @classmethod
     def from_env(cls) -> "CortexConfig":
-        """Load config from environment variables."""
         return cls(
             base_url=os.getenv("CORTEX_BASE_URL", "http://localhost"),
             feature_store_url=os.getenv("CORTEX_FEATURE_STORE_URL"),
@@ -57,4 +41,5 @@ class CortexConfig:
             scheduler_url=os.getenv("CORTEX_SCHEDULER_URL"),
             kafka_bootstrap_servers=os.getenv("CORTEX_KAFKA_BOOTSTRAP_SERVERS"),
             timeout=float(os.getenv("CORTEX_TIMEOUT", "10")),
+            api_key=os.getenv("CORTEX_API_KEY"),
         )

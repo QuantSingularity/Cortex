@@ -8,7 +8,7 @@ from cortex_sdk import CortexClient, CortexConfig
 
 
 def _mock_transport(responses: dict):
-    """Build an httpx mock transport from a URL → response dict."""
+    """Build an httpx mock transport from a URL to response dict."""
 
     class MockTransport(httpx.BaseTransport):
         def handle_request(self, request):

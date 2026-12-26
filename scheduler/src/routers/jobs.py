@@ -1,29 +1,46 @@
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from cortex_common.db import get_db
+from cortex_common.models import RetrainingJob, ScheduledTrigger
+from cortex_common.security import Role, requires
+from cortex_common.types import Name
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database import RetrainingJob, ScheduledTrigger, get_db
-from ..scheduler import register_schedule, trigger_now
+from .. import schedules
+from ..service import (
+    CoolingDown,
+    JobActive,
+    RegistryUnavailable,
+    UnknownModel,
+    ensure_model,
+    submit,
+)
 
 router = APIRouter()
 
 
 class TriggerRequest(BaseModel):
-    model_name: str
-    trigger_type: str = "manual"
-    metadata: Dict[str, Any] = {}
+    model_config = ConfigDict(protected_namespaces=())
+
+    model_name: Name
+    trigger_type: Literal["manual", "drift", "scheduled"] = "manual"
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ScheduleRequest(BaseModel):
-    model_name: str
-    cron_expr: str  # e.g. "0 2 * * *"  (daily at 2am)
+    model_config = ConfigDict(protected_namespaces=())
+
+    model_name: Name
+    cron_expr: str = Field(..., max_length=64)
 
 
 class JobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
+
     id: int
     model_name: str
     trigger_type: str
@@ -32,25 +49,41 @@ class JobResponse(BaseModel):
     started_at: Optional[datetime]
     completed_at: Optional[datetime]
     error_message: Optional[str]
-
-    class Config:
-        from_attributes = True
+    metadata: Optional[Dict[str, Any]] = Field(None, validation_alias="metadata_")
 
 
 @router.post("/trigger", status_code=202)
+@requires(Role.WRITE)
 async def trigger_retraining(body: TriggerRequest):
-    """Immediately trigger a retraining job (async, non-blocking)."""
-    await trigger_now(body.model_name, body.trigger_type, body.metadata)
+    """Start a retraining job in the background."""
+    try:
+        job = await submit(body.model_name, body.trigger_type, body.metadata)
+    except UnknownModel as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RegistryUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (JobActive, CoolingDown) as exc:
+        if body.trigger_type == "drift":
+            return {"status": "skipped", "message": str(exc)}
+        raise HTTPException(409, str(exc)) from exc
     return {
         "status": "accepted",
+        "job_id": job.id,
         "message": f"Retraining job queued for '{body.model_name}'",
     }
 
 
 @router.post("/schedule", status_code=201)
 async def create_schedule(body: ScheduleRequest):
-    """Register a cron-based retraining schedule for a model."""
-    await register_schedule(body.model_name, body.cron_expr)
+    try:
+        await ensure_model(body.model_name)
+        await schedules.register(body.model_name, body.cron_expr)
+    except UnknownModel as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RegistryUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, f"Invalid cron expression: {exc}") from exc
     return {
         "status": "scheduled",
         "model_name": body.model_name,
@@ -60,43 +93,48 @@ async def create_schedule(body: ScheduleRequest):
 
 @router.get("/schedules")
 async def list_schedules(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
+    rows = await db.scalars(
         select(ScheduledTrigger).order_by(ScheduledTrigger.model_name)
     )
-    rows = result.scalars().all()
     return [
         {
-            "model_name": r.model_name,
-            "cron_expr": r.cron_expr,
-            "enabled": r.enabled,
-            "created_at": r.created_at,
+            "model_name": row.model_name,
+            "cron_expr": row.cron_expr,
+            "enabled": row.enabled,
+            "next_run_at": row.next_run_at,
+            "created_at": row.created_at,
         }
-        for r in rows
+        for row in rows
     ]
+
+
+@router.delete("/schedules/{model_name}", status_code=204)
+async def delete_schedule(model_name: str):
+    if not await schedules.remove(model_name):
+        raise HTTPException(404, f"No schedule for '{model_name}'")
 
 
 @router.get("/", response_model=list[JobResponse])
 async def list_jobs(
     model_name: Optional[str] = None,
     status: Optional[str] = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
-    q = select(RetrainingJob)
+    query = select(RetrainingJob)
     if model_name:
-        q = q.where(RetrainingJob.model_name == model_name)
+        query = query.where(RetrainingJob.model_name == model_name)
     if status:
-        q = q.where(RetrainingJob.status == status)
-    result = await db.execute(
-        q.order_by(RetrainingJob.triggered_at.desc()).limit(limit)
+        query = query.where(RetrainingJob.status == status)
+    result = await db.scalars(
+        query.order_by(RetrainingJob.triggered_at.desc()).limit(limit)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.get("/{job_id}", response_model=JobResponse)
 async def get_job(job_id: int, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(RetrainingJob).where(RetrainingJob.id == job_id))
-    job = result.scalar_one_or_none()
+    job = await db.get(RetrainingJob, job_id)
     if not job:
         raise HTTPException(404, f"Job #{job_id} not found")
     return job
