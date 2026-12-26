@@ -65,5 +65,5 @@ class TrainingRow(BaseModel):
 class TrainingDataRequest(BaseModel):
     rows: List[TrainingRow] = Field(..., min_length=1, max_length=10_000)
     feature_names: Optional[List[Name]] = Field(None, min_length=1)
-    max_age_seconds: Optional[int] = Field(None, gt=0)
+    max_age_seconds: Optional[int] = Field(None, gt=0, le=100 * 365 * 24 * 3600)
     exclude_late_arrivals: bool = False

@@ -37,3 +37,11 @@ def test_online_values_from_old_and_new_releases_decode():
     assert decode(f'{{"v": 3, "ts": {ts}}}') == 3
     assert decode("250.0") == 250.0
     assert decode('"x"') == "x"
+
+
+def test_an_oversized_max_age_is_rejected():
+    from src.schemas import TrainingDataRequest
+
+    rows = [{"entity_id": "e", "timestamp": "2026-01-01T00:00:00Z"}]
+    with pytest.raises(ValueError):
+        TrainingDataRequest(rows=rows, max_age_seconds=10**20)
