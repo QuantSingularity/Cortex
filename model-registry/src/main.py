@@ -1,53 +1,42 @@
-"""
-Cortex Model Registry Service
-Stores model versions, metadata, performance metrics, and manages stage transitions.
-"""
+"""Cortex Model Registry: versions, stages, metrics and artifacts."""
 
-import logging
-from contextlib import asynccontextmanager
+import asyncio
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import Gauge
-from prometheus_fastapi_instrumentator import Instrumentator
+from cortex_common.db import session_scope
+from cortex_common.service import cancel, create_app, every
 
-from .database import init_db
-from .routers import metrics, models, versions
+from .metrics import refresh_production_gauge
+from .routers import artifacts, metrics, models, versions
 
-logging.basicConfig(level="INFO")
-logger = logging.getLogger("cortex.model-registry")
-
-MODELS_IN_PRODUCTION = Gauge(
-    "cortex_models_in_production",
-    "Number of model versions currently in production stage",
-)
+_refresher: asyncio.Task | None = None
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Starting Cortex Model Registry...")
-    await init_db()
-    yield
-    logger.info("Shutting down Cortex Model Registry...")
+async def _refresh() -> None:
+    async with session_scope() as db:
+        await refresh_production_gauge(db)
 
 
-app = FastAPI(
+async def startup() -> None:
+    global _refresher
+    await _refresh()
+    # Other replicas change the data too.
+    _refresher = asyncio.create_task(every(15, _refresh))
+
+
+async def shutdown() -> None:
+    await cancel(_refresher)
+
+
+app = create_app(
+    name="cortex-model-registry",
     title="Cortex Model Registry",
-    description="Versioned model registry with metadata and metrics tracking",
-    version="0.1.0",
-    lifespan=lifespan,
+    description="Versioned model registry with metadata, metrics and artifacts",
+    routers=[
+        (models.router, "/models", "Models"),
+        (versions.router, "/models", "Versions"),
+        (metrics.router, "/models", "Metrics"),
+        (artifacts.router, "/models", "Artifacts"),
+    ],
+    startup=startup,
+    shutdown=shutdown,
 )
-
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
-)
-Instrumentator().instrument(app).expose(app)
-
-app.include_router(models.router, prefix="/models", tags=["Models"])
-app.include_router(versions.router, prefix="/models", tags=["Versions"])
-app.include_router(metrics.router, prefix="/models", tags=["Metrics"])
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "cortex-model-registry"}

@@ -1,68 +1,58 @@
-"""
-Cortex Drift Detection Service
-Detects feature distribution drift using KS test and PSI.
-Consumes live feature events from Kafka and compares against reference distributions.
-"""
+"""Cortex Drift Detection: KS and PSI on live feature distributions."""
 
-import logging
-from contextlib import asynccontextmanager
+import asyncio
+import os
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import Counter, Gauge
-from prometheus_fastapi_instrumentator import Instrumentator
+import httpx
+import redis.asyncio as redis
+from cortex_common.db import TRANSIENT_ERRORS
+from cortex_common.kafka import consume_forever
+from cortex_common.service import cancel, create_app
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from .database import init_db
-from .kafka_consumer import start_kafka_consumer
+from .monitor import DriftMonitor
+from .routers import drift, reference
+from .windows import RedisWindows
 
-logging.basicConfig(level="INFO")
-logger = logging.getLogger("cortex.drift-detection")
-
-# Metrics must be defined before importing the routers: drift.py does
-# `from ..main import DRIFT_ALERTS_TOTAL, DRIFT_SCORE_GAUGE`. Defining them after
-# the router import caused a circular-import error that stopped the service from
-# starting.
-DRIFT_SCORE_GAUGE = Gauge(
-    "cortex_drift_score",
-    "Latest drift score per feature",
-    ["model_name", "feature_name", "test_type"],
-)
-DRIFT_ALERTS_TOTAL = Counter(
-    "cortex_drift_alerts_total",
-    "Total drift alerts triggered",
-    ["model_name", "feature_name"],
-)
-
-from .routers import drift, reference  # noqa: E402  (must follow metrics)
+_consumer: asyncio.Task | None = None
+_redis: redis.Redis | None = None
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Starting Cortex Drift Detection...")
-    await init_db()
-    await start_kafka_consumer()
-    yield
-    logger.info("Shutting down Cortex Drift Detection...")
+async def startup() -> None:
+    global _consumer, _redis
+    _redis = redis.from_url(
+        os.getenv("REDIS_URL", "redis://redis:6379/0"), decode_responses=True
+    )
+    windows = RedisWindows(_redis, int(os.getenv("DRIFT_WINDOW_SIZE", "500")))
+    _consumer = asyncio.create_task(
+        consume_forever(
+            "cortex-drift-detection",
+            DriftMonitor(windows).handle,
+            transient=(
+                *TRANSIENT_ERRORS,
+                RedisConnectionError,
+                RedisTimeoutError,
+                httpx.HTTPError,
+            ),
+        )
+    )
 
 
-app = FastAPI(
+async def shutdown() -> None:
+    await cancel(_consumer)
+    if _redis:
+        await _redis.aclose()
+
+
+app = create_app(
+    name="cortex-drift-detection",
     title="Cortex Drift Detection",
-    description="Statistical drift detection via KS test and PSI on incoming feature distributions",
-    version="0.1.0",
-    lifespan=lifespan,
+    description="Drift detection with KS and PSI",
+    routers=[
+        (reference.router, "/reference", "Reference Distributions"),
+        (drift.router, "/drift", "Drift Reports"),
+    ],
+    startup=startup,
+    shutdown=shutdown,
 )
-
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
-)
-Instrumentator().instrument(app).expose(app)
-
-app.include_router(
-    reference.router, prefix="/reference", tags=["Reference Distributions"]
-)
-app.include_router(drift.router, prefix="/drift", tags=["Drift Reports"])
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "cortex-drift-detection"}

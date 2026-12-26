@@ -1,97 +1,78 @@
-"""
-Kafka-based feature publisher.
-Use this for high-throughput, low-latency feature streaming
-instead of the HTTP push endpoint.
-"""
+"""Publish feature events straight to Kafka for high throughput ingestion."""
 
 from __future__ import annotations
 
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from .exceptions import CortexError
 
 logger = logging.getLogger("cortex.sdk.kafka")
 
 
 class KafkaFeaturePublisher:
-    """
-    Publishes feature events directly to Kafka.
+    """One message per entity, read by both the feature store and drift detection.
 
-    Use when you need:
-    - Sub-millisecond publishing latency
-    - Very high throughput (>10k events/sec)
-    - Decoupled, fire-and-forget feature ingestion
-
-    Examples
-    --------
-        publisher = KafkaFeaturePublisher("kafka:9092")
-        publisher.publish(
-            model_name="fraud_model",
-            feature_group="user_features",
-            entity_id="u_123",
-            features={"amount": 250.0, "hour": 14},
-        )
-        publisher.close()
+    Sends are asynchronous. `flush` and `close` raise CortexError if any
+    message could not be delivered.
     """
 
     def __init__(
         self,
         bootstrap_servers: str,
         topic: str = "cortex.features",
+        producer: Any = None,
     ):
-        try:
+        if producer is None:
             from kafka import KafkaProducer
 
-            self._producer = KafkaProducer(
-                bootstrap_servers=bootstrap_servers,
-                value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-                acks="all",
-                retries=3,
+            producer = KafkaProducer(
+                bootstrap_servers=bootstrap_servers, acks="all", retries=3
             )
-            self._topic = topic
-            logger.info(f"Kafka producer connected to {bootstrap_servers}")
-        except ImportError:
-            raise ImportError(
-                "kafka-python is required for KafkaFeaturePublisher. "
-                "Install it: pip install kafka-python"
-            )
+        self._producer = producer
+        self._topic = topic
+        self._pending: list = []
 
     def publish(
         self,
-        model_name: str,
+        model_name: Optional[str],
         feature_group: str,
         entity_id: str,
         features: Dict[str, Any],
-        version: str = "latest",
+        version: Optional[str] = None,
         event_timestamp: Optional[datetime] = None,
     ) -> None:
-        ts = (event_timestamp or datetime.now(timezone.utc)).isoformat()
-        for feature_name, value in features.items():
-            event = {
-                "model_name": model_name,
-                "feature_group": feature_group,
-                "entity_id": entity_id,
-                "feature_name": feature_name,
-                "value": value,
-                "version": version,
-                "event_timestamp": ts,
-            }
-            self._producer.send(self._topic, value=event)
+        """Queue one event. Without a version, drift detection compares against
+        the model's production version."""
+        event = {
+            "feature_group": feature_group,
+            "entity_id": entity_id,
+            "features": features,
+            "model_name": model_name,
+            "version": version,
+            "event_timestamp": (
+                event_timestamp or datetime.now(timezone.utc)
+            ).isoformat(),
+        }
+        self._pending.append(
+            self._producer.send(
+                self._topic,
+                key=entity_id.encode("utf-8"),
+                value=json.dumps(event, allow_nan=False).encode("utf-8"),
+            )
+        )
 
     def publish_batch(
         self,
-        model_name: str,
+        model_name: Optional[str],
         feature_group: str,
-        records: list[Dict[str, Any]],
-        version: str = "latest",
+        records: List[Dict[str, Any]],
+        version: Optional[str] = None,
     ) -> int:
-        """
-        Publish multiple feature records at once.
-        Each record must have: entity_id, features (dict).
-        Returns number of events published.
-        """
-        count = 0
+        """Publish records of {entity_id, features} and return the number of
+        feature values delivered."""
         for record in records:
             self.publish(
                 model_name=model_name,
@@ -100,13 +81,24 @@ class KafkaFeaturePublisher:
                 features=record["features"],
                 version=version,
             )
-            count += len(record["features"])
+        self.flush()
+        return sum(len(record["features"]) for record in records)
+
+    def flush(self) -> None:
         self._producer.flush()
-        return count
+        pending, self._pending = self._pending, []
+        failed = [future for future in pending if future.failed()]
+        if failed:
+            raise CortexError(
+                f"{len(failed)} of {len(pending)} events were not delivered: "
+                f"{failed[0].exception}"
+            )
 
     def close(self) -> None:
-        self._producer.flush()
-        self._producer.close()
+        try:
+            self.flush()
+        finally:
+            self._producer.close()
 
     def __enter__(self):
         return self

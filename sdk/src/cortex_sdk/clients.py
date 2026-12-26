@@ -1,47 +1,22 @@
+"""Clients for serving, drift detection and the scheduler."""
+
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-import httpx
-
-from .exceptions import _raise_for_status
-
-# ─── Serving Client ────────────────────────────────────────────────────────────
+from ._http import BaseClient, segment
 
 
-class ServingClient:
-    """
-    Client for the Cortex Serving layer.
-
-    Examples
-    --------
-        result = client.serving.predict("fraud_model", [{"amount": 500.0, "hour": 22}])
-        result = client.serving.predict("fraud_model", features, return_proba=True)
-        client.serving.deploy("fraud_model", "1.0.0")
-        client.serving.list_deployments()
-    """
-
-    def __init__(self, base_url: str, timeout: float = 10.0):
-        self._base = base_url.rstrip("/")
-        self._timeout = timeout
-
+class ServingClient(BaseClient):
     def predict(
         self,
         model_name: str,
         features: List[Dict[str, Any]],
         return_proba: bool = False,
     ) -> dict:
-        """Run real-time inference. Returns predictions + latency_ms."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/predict/{model_name}",
-                json={
-                    "features": features,
-                    "return_proba": return_proba,
-                },
-            )
-            _raise_for_status(r)
-            return r.json()
+        """Run inference. Rows are matched to the model by feature name."""
+        body = {"features": features, "return_proba": return_proba}
+        return self._request("POST", f"/predict/{segment(model_name)}", json=body)
 
     async def apredict(
         self,
@@ -49,64 +24,28 @@ class ServingClient:
         features: List[Dict[str, Any]],
         return_proba: bool = False,
     ) -> dict:
-        """Async inference."""
-        async with httpx.AsyncClient(timeout=self._timeout) as c:
-            r = await c.post(
-                f"{self._base}/predict/{model_name}",
-                json={
-                    "features": features,
-                    "return_proba": return_proba,
-                },
-            )
-            _raise_for_status(r)
-            return r.json()
+        body = {"features": features, "return_proba": return_proba}
+        path = f"/predict/{segment(model_name)}"
+        return await self._arequest("POST", path, json=body)
 
-    def deploy(self, model_name: str, version: str, config: Dict = {}) -> dict:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/deployments/",
-                json={"model_name": model_name, "version": version, "config": config},
-            )
-            _raise_for_status(r)
-            return r.json()
+    def deploy(
+        self, model_name: str, version: str, config: Optional[Dict] = None
+    ) -> dict:
+        body = {"model_name": model_name, "version": version, "config": config or {}}
+        return self._request("POST", "/deployments/", json=body)
 
     def undeploy(self, model_name: str) -> None:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.delete(f"{self._base}/deployments/{model_name}")
-            _raise_for_status(r)
+        self._request("DELETE", f"/deployments/{segment(model_name)}")
 
     def list_deployments(self, active_only: bool = True) -> List[dict]:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/deployments/", params={"active_only": active_only})
-            _raise_for_status(r)
-            return r.json()
+        params = {"active_only": active_only}
+        return self._request("GET", "/deployments/", params=params)
 
     def list_loaded(self) -> List[dict]:
-        """Models currently loaded in the serving cache."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/predict/loaded")
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", "/predict/loaded")
 
 
-# ─── Drift Detection Client ────────────────────────────────────────────────────
-
-
-class DriftClient:
-    """
-    Client for Cortex Drift Detection.
-
-    Examples
-    --------
-        client.drift.upload_reference("fraud_model", "1.0.0", "amount", samples=[...])
-        reports = client.drift.check("fraud_model", "1.0.0", "amount", current_samples=[...])
-        summary = client.drift.summary("fraud_model")
-    """
-
-    def __init__(self, base_url: str, timeout: float = 10.0):
-        self._base = base_url.rstrip("/")
-        self._timeout = timeout
-
+class DriftClient(BaseClient):
     def upload_reference(
         self,
         model_name: str,
@@ -114,19 +53,14 @@ class DriftClient:
         feature_name: str,
         samples: List[float],
     ) -> dict:
-        """Upload baseline (training-time) distribution for a feature."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/reference/",
-                json={
-                    "model_name": model_name,
-                    "version": version,
-                    "feature_name": feature_name,
-                    "samples": samples,
-                },
-            )
-            _raise_for_status(r)
-            return r.json()
+        """Store the training time distribution of one feature."""
+        body = {
+            "model_name": model_name,
+            "version": version,
+            "feature_name": feature_name,
+            "samples": samples,
+        }
+        return self._request("POST", "/reference/", json=body)
 
     def check(
         self,
@@ -134,24 +68,21 @@ class DriftClient:
         version: str,
         feature_name: str,
         current_samples: List[float],
-        ks_threshold: float = 0.05,
-        psi_threshold: float = 0.20,
+        ks_threshold: Optional[float] = None,
+        psi_threshold: Optional[float] = None,
     ) -> List[dict]:
-        """Run KS + PSI drift check. Returns list of drift reports (one per test)."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/drift/check",
-                json={
-                    "model_name": model_name,
-                    "version": version,
-                    "feature_name": feature_name,
-                    "current_samples": current_samples,
-                    "ks_threshold": ks_threshold,
-                    "psi_threshold": psi_threshold,
-                },
-            )
-            _raise_for_status(r)
-            return r.json()
+        """Run KS and PSI. Thresholds left as None use the server defaults."""
+        body: Dict[str, Any] = {
+            "model_name": model_name,
+            "version": version,
+            "feature_name": feature_name,
+            "current_samples": current_samples,
+        }
+        if ks_threshold is not None:
+            body["ks_threshold"] = ks_threshold
+        if psi_threshold is not None:
+            body["psi_threshold"] = psi_threshold
+        return self._request("POST", "/drift/check", json=body)
 
     def list_reports(
         self,
@@ -165,73 +96,37 @@ class DriftClient:
             params["model_name"] = model_name
         if feature_name:
             params["feature_name"] = feature_name
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/drift/reports", params=params)
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", "/drift/reports", params=params)
 
     def summary(self, model_name: str) -> List[dict]:
-        """Per-feature drift summary for a model (latest result per feature)."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(
-                f"{self._base}/drift/reports/summary", params={"model_name": model_name}
-            )
-            _raise_for_status(r)
-            return r.json()
+        params = {"model_name": model_name}
+        return self._request("GET", "/drift/reports/summary", params=params)
 
 
-# ─── Scheduler Client ──────────────────────────────────────────────────────────
-
-
-class SchedulerClient:
-    """
-    Client for Cortex Scheduler.
-
-    Examples
-    --------
-        client.scheduler.trigger("fraud_model")
-        client.scheduler.schedule("fraud_model", cron_expr="0 2 * * *")
-        client.scheduler.list_jobs(model_name="fraud_model")
-    """
-
-    def __init__(self, base_url: str, timeout: float = 10.0):
-        self._base = base_url.rstrip("/")
-        self._timeout = timeout
-
+class SchedulerClient(BaseClient):
     def trigger(
         self,
         model_name: str,
         trigger_type: str = "manual",
-        metadata: Dict = {},
+        metadata: Optional[Dict] = None,
     ) -> dict:
-        """Immediately trigger a retraining job (async, non-blocking)."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/jobs/trigger",
-                json={
-                    "model_name": model_name,
-                    "trigger_type": trigger_type,
-                    "metadata": metadata,
-                },
-            )
-            _raise_for_status(r)
-            return r.json()
+        body = {
+            "model_name": model_name,
+            "trigger_type": trigger_type,
+            "metadata": metadata or {},
+        }
+        return self._request("POST", "/jobs/trigger", json=body)
 
     def schedule(self, model_name: str, cron_expr: str) -> dict:
-        """Register a cron-based retraining schedule. e.g. '0 2 * * *' = daily 2am."""
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.post(
-                f"{self._base}/jobs/schedule",
-                json={"model_name": model_name, "cron_expr": cron_expr},
-            )
-            _raise_for_status(r)
-            return r.json()
+        """Register a UTC cron schedule, for example '0 2 * * *'."""
+        body = {"model_name": model_name, "cron_expr": cron_expr}
+        return self._request("POST", "/jobs/schedule", json=body)
+
+    def unschedule(self, model_name: str) -> None:
+        self._request("DELETE", f"/jobs/schedules/{segment(model_name)}")
 
     def list_schedules(self) -> List[dict]:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/jobs/schedules")
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", "/jobs/schedules")
 
     def list_jobs(
         self,
@@ -244,13 +139,7 @@ class SchedulerClient:
             params["model_name"] = model_name
         if status:
             params["status"] = status
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/jobs/", params=params)
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", "/jobs/", params=params)
 
     def get_job(self, job_id: int) -> dict:
-        with httpx.Client(timeout=self._timeout) as c:
-            r = c.get(f"{self._base}/jobs/{job_id}")
-            _raise_for_status(r)
-            return r.json()
+        return self._request("GET", f"/jobs/{int(job_id)}")

@@ -1,0 +1,4 @@
+# Pinning apt package versions breaks builds when Debian ships an update.
+ignored:
+  - DL3008
+failure-threshold: warning

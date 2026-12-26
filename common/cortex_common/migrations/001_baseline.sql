@@ -1,7 +1,6 @@
--- Cortex MLOps Backbone – Database Initialization
--- Run automatically on first postgres startup
+-- Baseline schema. Safe to run against a database created by an earlier release.
 
--- ─── Feature Store ────────────────────────────────────────────────────────────
+-- Feature Store
 
 CREATE TABLE IF NOT EXISTS feature_groups (
     id          SERIAL PRIMARY KEY,
@@ -37,7 +36,7 @@ CREATE TABLE IF NOT EXISTS feature_values (
 CREATE INDEX IF NOT EXISTS idx_fv_entity_group ON feature_values (feature_group, entity_id);
 CREATE INDEX IF NOT EXISTS idx_fv_timestamp    ON feature_values (event_timestamp DESC);
 
--- ─── Model Registry ───────────────────────────────────────────────────────────
+-- Model Registry
 
 CREATE TABLE IF NOT EXISTS registered_models (
     id          SERIAL PRIMARY KEY,
@@ -77,7 +76,7 @@ CREATE TABLE IF NOT EXISTS model_metrics_history (
 
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON model_metrics_history (model_name, version);
 
--- ─── Drift Detection ──────────────────────────────────────────────────────────
+-- Drift Detection
 
 CREATE TABLE IF NOT EXISTS drift_reports (
     id              BIGSERIAL PRIMARY KEY,
@@ -96,7 +95,7 @@ CREATE TABLE IF NOT EXISTS drift_reports (
 
 CREATE INDEX IF NOT EXISTS idx_drift_model ON drift_reports (model_name, version, reported_at DESC);
 
--- ─── Scheduler / Retraining Jobs ─────────────────────────────────────────────
+-- Scheduler / Retraining Jobs
 
 CREATE TABLE IF NOT EXISTS retraining_jobs (
     id              BIGSERIAL PRIMARY KEY,
@@ -111,3 +110,47 @@ CREATE TABLE IF NOT EXISTS retraining_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_model ON retraining_jobs (model_name, triggered_at DESC);
+
+-- Tables that earlier releases created from the services themselves
+
+CREATE TABLE IF NOT EXISTS model_deployments (
+    id           SERIAL PRIMARY KEY,
+    model_name   VARCHAR(128) NOT NULL,
+    version      VARCHAR(64)  NOT NULL,
+    artifact_uri TEXT         NOT NULL,
+    framework    VARCHAR(64),
+    is_active    BOOLEAN      DEFAULT TRUE,
+    config       JSONB        DEFAULT '{}',
+    deployed_at  TIMESTAMPTZ  DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ  DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS prediction_logs (
+    id           SERIAL PRIMARY KEY,
+    model_name   VARCHAR(128) NOT NULL,
+    version      VARCHAR(64)  NOT NULL,
+    input_hash   VARCHAR(64),
+    latency_ms   INTEGER,
+    status       VARCHAR(16)  DEFAULT 'success',
+    predicted_at TIMESTAMPTZ  DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS reference_distributions (
+    id           SERIAL PRIMARY KEY,
+    model_name   VARCHAR(128) NOT NULL,
+    version      VARCHAR(64)  NOT NULL,
+    feature_name VARCHAR(128) NOT NULL,
+    samples      JSONB        NOT NULL,
+    sample_count INTEGER      DEFAULT 0,
+    created_at   TIMESTAMPTZ  DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ  DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_triggers (
+    id         SERIAL PRIMARY KEY,
+    model_name VARCHAR(128) UNIQUE NOT NULL,
+    cron_expr  VARCHAR(64)  NOT NULL,
+    enabled    VARCHAR(8)   DEFAULT 'true',
+    created_at TIMESTAMPTZ  DEFAULT NOW(),
+    updated_at TIMESTAMPTZ  DEFAULT NOW()
+);

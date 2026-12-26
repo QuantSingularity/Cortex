@@ -1,11 +1,12 @@
-from datetime import datetime, timezone
+import random
 
-import numpy as np
+from cortex_common.db import get_db
+from cortex_common.models import ReferenceDistribution, utcnow
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import and_, select
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database import ReferenceDistribution, get_db
 from ..schemas import ReferenceResponse, ReferenceUploadRequest
 
 router = APIRouter()
@@ -17,55 +18,43 @@ MAX_STORED_SAMPLES = 10_000
 async def upload_reference(
     body: ReferenceUploadRequest, db: AsyncSession = Depends(get_db)
 ):
-    """Upload reference (baseline) feature distribution for a model version."""
-    existing = await db.execute(
-        select(ReferenceDistribution).where(
-            and_(
-                ReferenceDistribution.model_name == body.model_name,
-                ReferenceDistribution.version == body.version,
-                ReferenceDistribution.feature_name == body.feature_name,
-            )
-        )
-    )
-    ref = existing.scalar_one_or_none()
-
-    samples = body.samples[:MAX_STORED_SAMPLES]
-    arr = np.array(samples)
-    bin_edges = list(np.percentile(arr, np.linspace(0, 100, 11)))
-
-    if ref:
-        ref.samples = samples
-        ref.bin_edges = [round(float(e), 6) for e in bin_edges]
-        ref.bin_counts = []
-        ref.sample_count = len(samples)
-        ref.updated_at = datetime.now(timezone.utc)
-    else:
-        ref = ReferenceDistribution(
+    """Create or replace the baseline distribution of one feature."""
+    samples = body.samples
+    if len(samples) > MAX_STORED_SAMPLES:
+        # A random subset stays representative when the input is sorted.
+        samples = random.Random(0).sample(samples, MAX_STORED_SAMPLES)
+    values = {
+        "samples": samples,
+        "sample_count": len(samples),
+        "updated_at": utcnow(),
+    }
+    statement = (
+        insert(ReferenceDistribution)
+        .values(
             model_name=body.model_name,
             version=body.version,
             feature_name=body.feature_name,
-            samples=samples,
-            bin_edges=[round(float(e), 6) for e in bin_edges],
-            bin_counts=[],
-            sample_count=len(samples),
+            **values,
         )
-        db.add(ref)
-
+        .on_conflict_do_update(
+            index_elements=["model_name", "version", "feature_name"], set_=values
+        )
+        .returning(ReferenceDistribution)
+    )
+    reference = (await db.execute(statement)).scalar_one()
     await db.commit()
-    await db.refresh(ref)
-    return ref
+    return reference
 
 
 @router.get("/", response_model=list[ReferenceResponse])
 async def list_references(
-    model_name: str | None = None,
-    db: AsyncSession = Depends(get_db),
+    model_name: str | None = None, db: AsyncSession = Depends(get_db)
 ):
-    q = select(ReferenceDistribution)
+    query = select(ReferenceDistribution)
     if model_name:
-        q = q.where(ReferenceDistribution.model_name == model_name)
-    result = await db.execute(q.order_by(ReferenceDistribution.created_at.desc()))
-    return result.scalars().all()
+        query = query.where(ReferenceDistribution.model_name == model_name)
+    result = await db.scalars(query.order_by(ReferenceDistribution.created_at.desc()))
+    return result.all()
 
 
 @router.delete("/{model_name}/{version}/{feature_name}", status_code=204)
@@ -75,17 +64,14 @@ async def delete_reference(
     feature_name: str,
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
+    reference = await db.scalar(
         select(ReferenceDistribution).where(
-            and_(
-                ReferenceDistribution.model_name == model_name,
-                ReferenceDistribution.version == version,
-                ReferenceDistribution.feature_name == feature_name,
-            )
+            ReferenceDistribution.model_name == model_name,
+            ReferenceDistribution.version == version,
+            ReferenceDistribution.feature_name == feature_name,
         )
     )
-    ref = result.scalar_one_or_none()
-    if not ref:
+    if not reference:
         raise HTTPException(404, "Reference distribution not found")
-    await db.delete(ref)
+    await db.delete(reference)
     await db.commit()

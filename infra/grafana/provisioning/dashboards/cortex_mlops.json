@@ -60,7 +60,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
       "targets": [
         {
-          "expr": "cortex_retraining_jobs_total",
+          "expr": "sum by (status) (cortex_retraining_jobs_total)",
           "legendFormat": "{{status}}"
         }
       ]
@@ -72,7 +72,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 16 },
       "targets": [
         {
-          "expr": "cortex_models_in_production",
+          "expr": "max(cortex_models_in_production)",
           "legendFormat": ""
         }
       ]

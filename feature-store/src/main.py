@@ -1,67 +1,47 @@
-"""
-Cortex Feature Store Service
-Lightweight custom feature store backed by Redis (online) and PostgreSQL (offline).
-"""
+"""Cortex Feature Store: Redis for online values, PostgreSQL for history."""
 
-import logging
-from contextlib import asynccontextmanager
+import asyncio
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import Counter, Histogram
-from prometheus_fastapi_instrumentator import Instrumentator
+from cortex_common.db import TRANSIENT_ERRORS
+from cortex_common.kafka import consume_forever
+from cortex_common.service import create_app
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from .database import init_db
-from .kafka_consumer import start_kafka_consumer
+from .ingest import handle_message
+from .online import close_redis
 from .routers import feature_groups, features, online_store
 
-logging.basicConfig(level="INFO")
-logger = logging.getLogger("cortex.feature-store")
-
-# ─── Prometheus Metrics ────────────────────────────────────────────────────────
-FEATURE_WRITES = Counter(
-    "cortex_feature_writes_total", "Total feature writes", ["feature_group"]
-)
-FEATURE_READS = Counter(
-    "cortex_feature_reads_total", "Total feature reads", ["feature_group"]
-)
-WRITE_LATENCY = Histogram(
-    "cortex_feature_write_duration_seconds", "Feature write latency"
-)
+_consumer: asyncio.Task | None = None
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Starting Cortex Feature Store...")
-    await init_db()
-    await start_kafka_consumer()
-    yield
-    logger.info("Shutting down Cortex Feature Store...")
+async def startup() -> None:
+    global _consumer
+    _consumer = asyncio.create_task(
+        consume_forever(
+            "cortex-feature-store",
+            handle_message,
+            transient=(*TRANSIENT_ERRORS, RedisConnectionError, RedisTimeoutError),
+        )
+    )
 
 
-app = FastAPI(
+async def shutdown() -> None:
+    if _consumer:
+        _consumer.cancel()
+        await asyncio.gather(_consumer, return_exceptions=True)
+    await close_redis()
+
+
+app = create_app(
+    name="cortex-feature-store",
     title="Cortex Feature Store",
-    description="Online + offline feature store for Cortex MLOps Backbone",
-    version="0.1.0",
-    lifespan=lifespan,
+    description="Online and offline feature store",
+    routers=[
+        (feature_groups.router, "/feature-groups", "Feature Groups"),
+        (features.router, "/features", "Features"),
+        (online_store.router, "/online", "Online Store"),
+    ],
+    startup=startup,
+    shutdown=shutdown,
 )
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-Instrumentator().instrument(app).expose(app)
-
-app.include_router(
-    feature_groups.router, prefix="/feature-groups", tags=["Feature Groups"]
-)
-app.include_router(features.router, prefix="/features", tags=["Features"])
-app.include_router(online_store.router, prefix="/online", tags=["Online Store"])
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "cortex-feature-store"}
