@@ -40,37 +40,40 @@ Compose.
 
 ## Architecture
 
+Applications call every service over HTTP with an `X-API-Key` header, and publish
+feature events to Kafka.
+
+```mermaid
+flowchart LR
+    apps(["Applications<br/>cortex-sdk"])
+    kafka[["Kafka<br/>cortex.features"]]
+    fs["Feature Store<br/>:8001"]
+    drift["Drift Detection<br/>:8004"]
+    sched["Scheduler<br/>:8005"]
+    serving["Serving<br/>:8003"]
+    reg["Model Registry<br/>:8002"]
+
+    apps -->|feature events| kafka
+    kafka --> fs
+    kafka --> drift
+    drift -->|drift detected| sched
+    sched -->|new staging version| reg
+    apps --> serving
+    serving -->|reads version| reg
+    apps --> fs & drift & sched & reg
+
+    classDef edge fill:#1f6feb,stroke:#58a6ff,color:#fff
+    class apps,kafka edge
+```
+
+### Data stores
+
 ```mermaid
 flowchart TB
-    apps(["<b>Applications</b><br/>cortex-sdk"])
-    kafka[["<b>Kafka</b><br/>cortex.features"]]
-
-    subgraph services["Cortex services"]
-        drift["<b>Drift Detection</b><br/>:8004"]
-        fs["<b>Feature Store</b><br/>:8001"]
-        sched["<b>Scheduler</b><br/>:8005"]
-        serving["<b>Serving</b><br/>:8003"]
-        reg["<b>Model Registry</b><br/>:8002"]
-    end
-
-    postgres[("<b>PostgreSQL</b><br/>history, registry, reports, jobs")]
-    redis[("<b>Redis</b><br/>online values, drift windows")]
-    artifacts[("<b>Artifacts</b><br/>volume or S3")]
-
-    apps -->|"HTTP with X-API-Key"| services
-    apps -->|"feature events"| kafka
-    kafka --> drift
-    kafka --> fs
-    drift -->|"drift detected"| sched
-    sched -->|"new staging version"| reg
-    serving -->|"reads version"| reg
-
-    services ----> postgres
-    fs ----> redis
-    drift ----> redis
-    sched -->|"writes"| artifacts
-    reg -->|"writes"| artifacts
-    serving -->|"reads"| artifacts
+    all["All five services"] --> pg[("PostgreSQL<br/>history, registry,<br/>reports, jobs")]
+    online["Feature Store<br/>Drift Detection"] --> redis[("Redis<br/>online values,<br/>drift windows")]
+    writers["Model Registry<br/>Scheduler"] -->|write| art[("Artifacts<br/>volume or S3")]
+    serving["Serving"] -->|reads| art
 ```
 
 Prometheus scrapes every service on `/metrics`, and Grafana reads from
